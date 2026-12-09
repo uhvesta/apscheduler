@@ -1340,6 +1340,44 @@ class TestTornadoScheduler(SchedulerImplementationTestBase):
         io_loop.add_callback(io_loop.stop)
         thread.join()
 
+    def test_start_timer_uses_monotonic_asyncio_loop(
+        self, io_loop, scheduler, monkeypatch
+    ):
+        """
+        Test that _start_timer schedules directly on asyncio_loop.call_later rather
+        than going through IOLoop.add_timeout/call_later, which computes deadlines
+        twice via wall-clock IOLoop.time() and inflates delays on backward clock jumps.
+        """
+        monkeypatch.setattr(
+            io_loop,
+            "time",
+            MagicMock(
+                side_effect=AssertionError("wall-clock IOLoop.time() must not be called")
+            ),
+        )
+        scheduler._start_timer(0.5)
+        timeout = scheduler._timeout
+        try:
+            assert timeout is not None
+            assert not timeout.cancelled()
+        finally:
+            scheduler._stop_timer()
+            assert timeout.cancelled()
+            io_loop.close()
+
+    def test_start_timer_fallback_without_asyncio_loop(self, io_loop, scheduler):
+        legacy_ioloop = MagicMock(spec=["call_later", "remove_timeout", "add_callback"])
+        scheduler._ioloop = legacy_ioloop
+        try:
+            scheduler._start_timer(0.5)
+            legacy_ioloop.call_later.assert_called_once_with(0.5, scheduler.wakeup)
+
+            handle = legacy_ioloop.call_later.return_value
+            scheduler._stop_timer()
+            legacy_ioloop.remove_timeout.assert_called_once_with(handle)
+        finally:
+            io_loop.close()
+
 
 class TestTwistedScheduler(SchedulerImplementationTestBase):
     @pytest.fixture
