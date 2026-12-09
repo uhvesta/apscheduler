@@ -1,4 +1,3 @@
-from datetime import timedelta
 from functools import wraps
 
 from apscheduler.schedulers import SchedulerNotRunningError
@@ -54,9 +53,14 @@ class TornadoScheduler(BaseScheduler):
     def _start_timer(self, wait_seconds):
         self._stop_timer()
         if wait_seconds is not None:
-            self._timeout = self._ioloop.add_timeout(
-                timedelta(seconds=wait_seconds), self.wakeup
-            )
+            asyncio_loop = getattr(self._ioloop, "asyncio_loop", None)
+            if asyncio_loop is not None:
+                # Tornado's IOLoop.add_timeout/call_later converts delays through
+                # non-monotonic IOLoop.time() (time.time()) twice before delegating to
+                # asyncio_loop.call_later, so wall-clock jumps inflate the delay.
+                self._timeout = asyncio_loop.call_later(wait_seconds, self.wakeup)
+            else:
+                self._timeout = self._ioloop.call_later(wait_seconds, self.wakeup)
 
     def _stop_timer(self):
         if self._timeout:
