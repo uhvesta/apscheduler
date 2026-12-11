@@ -776,9 +776,12 @@ class AsyncScheduler:
         """
         self._check_initialized()
         job_complete_event = anyio.Event()
+        released_job_ids: set[UUID] = set()
 
         def listener(event: JobReleased) -> None:
-            if event.job_id == job_id:
+            if job_id is None:
+                released_job_ids.add(event.job_id)
+            elif event.job_id == job_id:
                 job_complete_event.set()
 
         job_id: UUID | None = None
@@ -791,7 +794,8 @@ class AsyncScheduler:
                 metadata=metadata,
                 result_expiration_time=timedelta(minutes=15),
             )
-            await job_complete_event.wait()
+            if job_id not in released_job_ids:
+                await job_complete_event.wait()
 
         result = await self.get_job_result(job_id)
         if result is None:
@@ -1179,6 +1183,7 @@ class AsyncScheduler:
                 result = JobResult.from_job(
                     job, JobOutcome.missed_start_deadline, finished_at=start_time
                 )
+                self._running_jobs.discard(job)
                 await self.data_store.release_job(self.identity, job, result)
                 return
 
@@ -1196,6 +1201,7 @@ class AsyncScheduler:
                     result = JobResult.from_job(
                         job, JobOutcome.cancelled, started_at=start_time
                     )
+                    self._running_jobs.discard(job)
                     await self.data_store.release_job(self.identity, job, result)
             except BaseException as exc:
                 if isinstance(exc, Exception):
@@ -1211,6 +1217,7 @@ class AsyncScheduler:
                     started_at=start_time,
                     exception=exc,
                 )
+                self._running_jobs.discard(job)
                 await self.data_store.release_job(self.identity, job, result)
                 if not isinstance(exc, Exception):
                     raise
@@ -1222,8 +1229,9 @@ class AsyncScheduler:
                     started_at=start_time,
                     return_value=retval,
                 )
+                self._running_jobs.discard(job)
                 await self.data_store.release_job(self.identity, job, result)
             finally:
                 current_job.reset(token)
         finally:
-            self._running_jobs.remove(job)
+            self._running_jobs.discard(job)
