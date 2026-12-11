@@ -1264,6 +1264,46 @@ class TestAsyncScheduler:
             result = await scheduler.get_job_result(job_id)
             assert result.outcome is JobOutcome.cancelled
 
+    async def test_max_concurrent_jobs_async_event_broker(self) -> None:
+        class YieldingEventBroker(LocalEventBroker):
+            async def publish(self, event: Event) -> None:
+                await super().publish(event)
+                await anyio.lowlevel.checkpoint()
+
+        tasks_done = 0
+        scheduler = AsyncScheduler(
+            event_broker=YieldingEventBroker(), max_concurrent_jobs=1
+        )
+
+        async def finish_job() -> None:
+            nonlocal tasks_done
+            tasks_done += 1
+            if tasks_done == 2:
+                await scheduler.stop()
+
+        with fail_after(3):
+            async with scheduler:
+                await scheduler.configure_task("dummyjob", func=finish_job)
+                await scheduler.add_job("dummyjob")
+                await scheduler.add_job("dummyjob")
+                await scheduler.run_until_stopped()
+
+        assert tasks_done == 2
+
+    async def test_run_job_completes_before_add_job_returns(self) -> None:
+        class SlowPublishEventBroker(LocalEventBroker):
+            async def publish(self, event: Event) -> None:
+                await super().publish(event)
+                if isinstance(event, JobAdded):
+                    await anyio.sleep(0.05)
+
+        async with AsyncScheduler(event_broker=SlowPublishEventBroker()) as scheduler:
+            await scheduler.start_in_background()
+            with fail_after(3):
+                result = await scheduler.run_job(dummy_async_job)
+
+            assert result == "returnvalue"
+
 
 class TestSyncScheduler:
     def test_interface_parity(self) -> None:
