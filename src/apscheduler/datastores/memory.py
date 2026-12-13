@@ -134,6 +134,10 @@ class MemoryDataStore(BaseDataStore):
             schedule = self._schedules_by_id.pop(schedule_id, None)
             if schedule:
                 self._schedules.remove(schedule)
+                task_schedules = self._schedules_by_task_id[schedule.task_id]
+                task_schedules.discard(schedule)
+                if not task_schedules:
+                    del self._schedules_by_task_id[schedule.task_id]
                 event = ScheduleRemoved(
                     schedule_id=schedule.id,
                     task_id=schedule.task_id,
@@ -249,6 +253,8 @@ class MemoryDataStore(BaseDataStore):
                     continue
                 else:
                     task.running_jobs -= 1
+                    job.acquired_by = None
+                    job.acquired_until = None
 
             # Discard the job if its start deadline has passed
             if job.start_deadline and job.start_deadline < now:
@@ -299,39 +305,45 @@ class MemoryDataStore(BaseDataStore):
         return jobs
 
     async def release_job(self, scheduler_id: str, job: Job, result: JobResult) -> None:
+        # Delete the job atomically before any await so concurrent cleanup() /
+        # acquire_jobs() / release_job() calls cannot double-release or
+        # double-decrement running_jobs
+        stored_job = self._jobs_by_id.pop(result.job_id, None)
+        if stored_job is None:
+            return
+
         # Record the job result
         if result.expires_at > result.finished_at:
             self._job_results[result.job_id] = result
 
         # Decrement the number of running jobs for this task
-        if job.acquired_by:
-            self._tasks[job.task_id].running_jobs -= 1
-
-        # Delete the job
-        job = self._jobs_by_id.pop(result.job_id)
+        if stored_job.acquired_by:
+            self._tasks[stored_job.task_id].running_jobs -= 1
+            stored_job.acquired_by = None
+            stored_job.acquired_until = None
 
         # Remove the job from the jobs belonging to its task
-        task_jobs = self._jobs_by_task_id[job.task_id]
-        task_jobs.remove(job)
+        task_jobs = self._jobs_by_task_id[stored_job.task_id]
+        task_jobs.remove(stored_job)
         if not task_jobs:
-            del self._jobs_by_task_id[job.task_id]
+            del self._jobs_by_task_id[stored_job.task_id]
 
         # If this was a scheduled job, remove the job from the set of jobs belonging to
         # this schedule
-        if job.schedule_id:
-            schedule_jobs = self._jobs_by_schedule_id[job.schedule_id]
-            schedule_jobs.remove(job)
+        if stored_job.schedule_id:
+            schedule_jobs = self._jobs_by_schedule_id[stored_job.schedule_id]
+            schedule_jobs.remove(stored_job)
             if not schedule_jobs:
-                del self._jobs_by_schedule_id[job.schedule_id]
+                del self._jobs_by_schedule_id[stored_job.schedule_id]
 
         # Notify other schedulers
         await self._event_broker.publish(
             JobReleased.from_result(
                 result,
                 scheduler_id,
-                job.task_id,
-                job.schedule_id,
-                job.scheduled_fire_time,
+                stored_job.task_id,
+                stored_job.schedule_id,
+                stored_job.scheduled_fire_time,
             )
         )
 
@@ -376,19 +388,20 @@ class MemoryDataStore(BaseDataStore):
 
         # Finish any jobs whose leases have expired
         expired_jobs = [
-            job
+            (job, job.acquired_by)
             for job in self._jobs_by_id.values()
-            if job.acquired_until is not None and job.acquired_until < now
+            if job.acquired_by is not None
+            and job.acquired_until is not None
+            and job.acquired_until < now
         ]
-        for job in expired_jobs:
+        for job, acquired_by in expired_jobs:
             result = JobResult.from_job(
                 job=job, outcome=JobOutcome.abandoned, finished_at=now
             )
-            assert job.acquired_by is not None
-            await self.release_job(job.acquired_by, job, result)
+            await self.release_job(acquired_by, job, result)
 
         # Release any schedules whose leases have expired
-        for schedule in self._schedules:
+        for schedule in list(self._schedules):
             if schedule.acquired_until is not None and schedule.acquired_until < now:
                 schedule.acquired_by = None
                 schedule.acquired_until = None
