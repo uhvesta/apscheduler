@@ -192,3 +192,44 @@ def test_psycopg_broker_from_async_engine() -> None:
     assert broker.conninfo == (
         "postgresql://myuser:c %2F%25%40@localhost:7654/dbname?opt1=foo&opt2=bar"
     )
+
+
+async def test_concurrent_subscribe_unsubscribe_publish(logger: Logger) -> None:
+    """
+    Concurrent subscribe()/unsubscribe() calls from another thread (such as sync
+    Scheduler callers or sync event callbacks running in a worker thread) must
+    not race with publish_local() or raise RuntimeError during dict iteration.
+    """
+    import threading
+
+    from apscheduler.eventbrokers.local import LocalEventBroker
+
+    broker = LocalEventBroker()
+    async with AsyncExitStack() as exit_stack:
+        await broker.start(exit_stack, logger)
+        for _ in range(10):
+            broker.subscribe(lambda e: None)
+
+        stop = threading.Event()
+        errors: list[BaseException] = []
+
+        def mutator() -> None:
+            try:
+                for _ in range(30):
+                    if stop.is_set():
+                        break
+                    sub = broker.subscribe(lambda e: None)
+                    sub.unsubscribe()
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=mutator)
+        thread.start()
+        try:
+            for _ in range(30):
+                await broker.publish(Event())
+        finally:
+            stop.set()
+            thread.join()
+
+        assert errors == []

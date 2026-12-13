@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterable
 from contextlib import AsyncExitStack
 from inspect import iscoroutine, iscoroutinefunction
 from logging import Logger
+from threading import Lock
 from typing import Any
 
 import attrs
@@ -38,6 +39,7 @@ class BaseEventBroker(EventBroker):
     _subscriptions: dict[object, LocalSubscription] = attrs.field(
         init=False, factory=dict
     )
+    _subscriptions_lock: Lock = attrs.field(init=False, factory=Lock)
     _task_group: TaskGroup = attrs.field(init=False)
     _thread_limiter: CapacityLimiter = attrs.field(init=False)
 
@@ -64,26 +66,33 @@ class BaseEventBroker(EventBroker):
         subscription = LocalSubscription(
             callback, types, one_shot, is_async, token, self
         )
-        self._subscriptions[token] = subscription
+        with self._subscriptions_lock:
+            self._subscriptions[token] = subscription
         return subscription
 
     def unsubscribe(self, token: object) -> None:
-        self._subscriptions.pop(token, None)
+        with self._subscriptions_lock:
+            self._subscriptions.pop(token, None)
 
     async def publish_local(self, event: Event) -> None:
         event_type = type(event)
-        one_shot_tokens: list[object] = []
-        for subscription in self._subscriptions.values():
-            if (
-                subscription.event_types is None
-                or event_type in subscription.event_types
-            ):
-                self._task_group.start_soon(self._deliver_event, subscription, event)
-                if subscription.one_shot:
-                    one_shot_tokens.append(subscription.token)
+        matching: list[LocalSubscription] = []
+        with self._subscriptions_lock:
+            one_shot_tokens: list[object] = []
+            for subscription in self._subscriptions.values():
+                if (
+                    subscription.event_types is None
+                    or event_type in subscription.event_types
+                ):
+                    matching.append(subscription)
+                    if subscription.one_shot:
+                        one_shot_tokens.append(subscription.token)
 
-        for token in one_shot_tokens:
-            self.unsubscribe(token)
+            for token in one_shot_tokens:
+                self._subscriptions.pop(token, None)
+
+        for subscription in matching:
+            self._task_group.start_soon(self._deliver_event, subscription, event)
 
     async def _deliver_event(
         self, subscription: LocalSubscription, event: Event
