@@ -1264,6 +1264,46 @@ class TestAsyncScheduler:
             result = await scheduler.get_job_result(job_id)
             assert result.outcome is JobOutcome.cancelled
 
+    async def test_add_schedule_during_get_next_schedule_run_time(self) -> None:
+        in_empty_query = anyio.Event()
+
+        class SlowNextRunTimeDataStore(MemoryDataStore):
+            async def get_next_schedule_run_time(self) -> datetime | None:
+                result = await super().get_next_schedule_run_time()
+                if result is None and self._schedules:
+                    in_empty_query.set()
+                    await anyio.sleep(0.05)
+
+                return result
+
+        async with AsyncScheduler(
+            data_store=SlowNextRunTimeDataStore(), cleanup_interval=None
+        ) as scheduler:
+            s2_ran = anyio.Event()
+
+            async def job1() -> None:
+                pass
+
+            async def job2() -> None:
+                s2_ran.set()
+
+            await scheduler.configure_task("job1", func=job1)
+            await scheduler.configure_task("job2", func=job2)
+            await scheduler.start_in_background()
+
+            t1 = datetime.now(UTC) + timedelta(milliseconds=20)
+            await scheduler.add_schedule("job1", DateTrigger(t1), id="s1")
+
+            async def adder() -> None:
+                await in_empty_query.wait()
+                t2 = datetime.now(UTC) + timedelta(milliseconds=10)
+                await scheduler.add_schedule("job2", DateTrigger(t2), id="s2")
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(adder)
+                with fail_after(1):
+                    await s2_ran.wait()
+
 
 class TestSyncScheduler:
     def test_interface_parity(self) -> None:
