@@ -923,8 +923,8 @@ class AsyncScheduler:
 
         async def schedule_added_or_modified(event: Event) -> None:
             event_ = cast("ScheduleAdded | ScheduleUpdated", event)
-            if not wakeup_deadline or (
-                event_.next_fire_time and event_.next_fire_time < wakeup_deadline
+            if event_.next_fire_time and (
+                not wakeup_deadline or event_.next_fire_time < wakeup_deadline
             ):
                 self.logger.debug(
                     "Detected a %s event – waking up the scheduler to process "
@@ -1065,6 +1065,8 @@ class AsyncScheduler:
                 # woken up
                 wait_time = None
                 if len(schedules) < 100:
+                    wakeup_deadline = None
+                    wakeup_event = anyio.Event()
                     wakeup_deadline = await self.data_store.get_next_schedule_run_time()
                     if wakeup_deadline:
                         wait_time = (
@@ -1080,7 +1082,6 @@ class AsyncScheduler:
 
                     with move_on_after(wait_time):
                         await wakeup_event.wait()
-                        wakeup_event = anyio.Event()
                 else:
                     self.logger.debug("Processing more schedules on the next iteration")
 
