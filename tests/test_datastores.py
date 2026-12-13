@@ -925,6 +925,96 @@ async def test_reap_abandoned_jobs(
     assert task.running_jobs == 0
 
 
+async def test_memory_store_expired_lease_missed_deadline_running_jobs(
+    local_broker: EventBroker, logger: Logger
+) -> None:
+    store = MemoryDataStore()
+    async with AsyncExitStack() as exit_stack:
+        await local_broker.start(exit_stack, logger)
+        await store.start(exit_stack, local_broker, logger)
+
+        task = Task(
+            id="task1",
+            func="contextlib:asynccontextmanager",
+            job_executor="async",
+            max_running_jobs=1,
+        )
+        await store.add_task(task)
+
+        now = datetime.now(UTC)
+        job = Job(
+            task_id="task1",
+            executor="async",
+            start_deadline=now + timedelta(milliseconds=40),
+        )
+        await store.add_job(job)
+
+        acquired = await store.acquire_jobs("sched1", timedelta(milliseconds=20), 1)
+        assert len(acquired) == 1
+        assert (await store.get_task("task1")).running_jobs == 1
+
+        # Wait until both the lease and start_deadline have expired
+        await anyio.sleep(0.05)
+        assert await store.acquire_jobs("sched2", timedelta(milliseconds=20), 1) == []
+        assert (await store.get_task("task1")).running_jobs == 0
+
+
+async def test_memory_store_concurrent_cleanup_and_release_job(
+    logger: Logger,
+) -> None:
+    from apscheduler.eventbrokers.local import LocalEventBroker
+
+    class YieldingEventBroker(LocalEventBroker):
+        async def publish(self, event: Event) -> None:
+            await super().publish(event)
+            await anyio.lowlevel.checkpoint()
+
+    store = MemoryDataStore()
+    broker = YieldingEventBroker()
+    async with AsyncExitStack() as exit_stack:
+        await broker.start(exit_stack, logger)
+        await store.start(exit_stack, broker, logger)
+
+        task = Task(
+            id="task1",
+            func="contextlib:asynccontextmanager",
+            job_executor="async",
+            max_running_jobs=2,
+        )
+        await store.add_task(task)
+
+        job1 = Job(task_id="task1", executor="async")
+        job2 = Job(task_id="task1", executor="async")
+        await store.add_job(job1)
+        await store.add_job(job2)
+
+        await store.acquire_jobs("sched1", timedelta(milliseconds=20), 2)
+        await anyio.sleep(0.03)
+
+        result2 = JobResult.from_job(job2, JobOutcome.success, return_value=None)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(store.cleanup)
+            tg.start_soon(store.release_job, "sched1", job2, result2)
+
+        assert not await store.get_jobs()
+        assert (await store.get_task("task1")).running_jobs == 0
+
+
+async def test_memory_store_remove_schedules_cleans_task_index(
+    local_broker: EventBroker, logger: Logger, schedules: list[Schedule]
+) -> None:
+    store = MemoryDataStore()
+    async with AsyncExitStack() as exit_stack:
+        await local_broker.start(exit_stack, logger)
+        await store.start(exit_stack, local_broker, logger)
+
+        for schedule in schedules:
+            await store.add_schedule(schedule, ConflictPolicy.exception)
+
+        await store.remove_schedules(["s1", "s2", "s3"])
+        assert not store._schedules_by_task_id
+
+
 class TestRepr:
     async def test_memory(self, memory_store: MemoryDataStore) -> None:
         assert repr(memory_store) == "MemoryDataStore()"
